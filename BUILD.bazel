@@ -1,0 +1,23 @@
+load("@rules_rattle//rattle:defs.bzl", "rattle_library", "rattle_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "rattle_otlp",
+    srcs = ["src/lib.rt"],
+    spec = "specs/Lib.antt",
+    deps = [
+        "@rattle_protobuf//:rattle_protobuf",
+        "@rattle_trace//:rattle_trace",
+    ],
+)
+
+rattle_test(
+    name = "rattle_otlp_test",
+    srcs = ["src/lib.rt"],
+    spec = "specs/Lib.antt",
+    deps = [
+        "@rattle_protobuf//:rattle_protobuf",
+        "@rattle_trace//:rattle_trace",
+    ],
+)

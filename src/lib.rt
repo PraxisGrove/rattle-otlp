@@ -1,0 +1,1077 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-otlp`: CNCF OpenTelemetry Protocol (`OTLP/Protobuf` v1) binary wire encoder & decoder
+//! for `/v1/traces` (`ExportTraceServiceRequest`), `/v1/metrics` (`ExportMetricsServiceRequest`),
+//! and `/v1/logs` (`ExportLogsServiceRequest`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_protobuf::{ProtoError, ProtoReader, ProtoWriter};
+use rattle_trace::{Span, SpanAttr, SpanEvent, SpanKind, SpanStatus};
+use std::string::String;
+use std::vec::Vec;
+
+pub const OTLP_PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OtlpError {
+    Proto(ProtoError),
+    InvalidTraceIdLength(usize),
+    InvalidSpanIdLength(usize),
+    InvalidSpanKind(u64),
+    MissingMetricData,
+}
+
+impl From<ProtoError> for OtlpError {
+    fn from(e: ProtoError) -> OtlpError {
+        OtlpError::Proto(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. opentelemetry.proto.common.v1.AnyValue / KeyValue / Resource / Scope
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OtlpValue {
+    String(String),
+    Bool(bool),
+    Int(i64),
+    Double(f64),
+    Bytes(Vec<u8>),
+}
+
+impl OtlpValue {
+    pub fn from_span_attr(attr: &SpanAttr) -> OtlpValue {
+        match attr {
+            SpanAttr::Str(s) => OtlpValue::String(s.clone()),
+            SpanAttr::Int(i) => OtlpValue::Int(*i),
+            SpanAttr::Bool(b) => OtlpValue::Bool(*b),
+        }
+    }
+
+    pub fn to_span_attr(&self) -> SpanAttr {
+        match self {
+            OtlpValue::String(s) => SpanAttr::Str(s.clone()),
+            OtlpValue::Bool(b) => SpanAttr::Bool(*b),
+            OtlpValue::Int(i) => SpanAttr::Int(*i),
+            OtlpValue::Double(d) => SpanAttr::Str(format!("{d}")),
+            OtlpValue::Bytes(b) => SpanAttr::Int(b.len() as i64),
+        }
+    }
+
+    fn encode(&self, w: &mut ProtoWriter) -> Result<(), ProtoError> {
+        match self {
+            OtlpValue::String(s) => w.write_string(1, s),
+            OtlpValue::Bool(b) => w.write_bool(2, *b),
+            OtlpValue::Int(i) => w.write_int64(3, *i),
+            OtlpValue::Double(d) => w.write_double(4, *d),
+            OtlpValue::Bytes(b) => w.write_bytes(7, b),
+        }
+    }
+
+    fn decode(buf: &[u8]) -> Result<OtlpValue, OtlpError> {
+        let mut r = ProtoReader::new(buf);
+        let mut out = OtlpValue::String(String::new());
+        while let Some(f) = r.next_field()? {
+            match f.field_number {
+                1 => {
+                    if let Some(s) = f.value.as_str()? {
+                        out = OtlpValue::String(String::from(s));
+                    }
+                }
+                2 => {
+                    if let Some(b) = f.value.as_bool() {
+                        out = OtlpValue::Bool(b);
+                    }
+                }
+                3 => {
+                    if let Some(i) = f.value.as_i64() {
+                        out = OtlpValue::Int(i);
+                    }
+                }
+                4 => {
+                    if let Some(d) = f.value.as_f64() {
+                        out = OtlpValue::Double(d);
+                    }
+                }
+                7 => {
+                    if let Some(b) = f.value.as_bytes() {
+                        out = OtlpValue::Bytes(b.to_vec());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn write_key_value(w: &mut ProtoWriter, field_num: u32, key: &str, val: &OtlpValue) -> Result<(), ProtoError> {
+    w.write_embedded(field_num, |kv| {
+        kv.write_string(1, key)?;
+        kv.write_embedded(2, |av| val.encode(av))
+    })
+}
+
+fn decode_key_value(buf: &[u8]) -> Result<(String, OtlpValue), OtlpError> {
+    let mut r = ProtoReader::new(buf);
+    let mut key = String::new();
+    let mut val = OtlpValue::String(String::new());
+    while let Some(f) = r.next_field()? {
+        match f.field_number {
+            1 => {
+                if let Some(s) = f.value.as_str()? {
+                    key = String::from(s);
+                }
+            }
+            2 => {
+                if let Some(b) = f.value.as_bytes() {
+                    val = OtlpValue::decode(b)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((key, val))
+}
+
+fn write_resource(w: &mut ProtoWriter, attrs: &[(String, OtlpValue)]) -> Result<(), ProtoError> {
+    w.write_embedded(1, |res| {
+        for (k, v) in attrs {
+            write_key_value(res, 1, k, v)?;
+        }
+        Ok(())
+    })
+}
+
+fn decode_resource(buf: &[u8]) -> Result<Vec<(String, OtlpValue)>, OtlpError> {
+    let mut r = ProtoReader::new(buf);
+    let mut attrs = Vec::new();
+    while let Some(f) = r.next_field()? {
+        if f.field_number == 1
+            && let Some(b) = f.value.as_bytes()
+        {
+            attrs.push(decode_key_value(b)?);
+        }
+    }
+    Ok(attrs)
+}
+
+fn write_scope(w: &mut ProtoWriter, scope_name: &str, scope_version: &str) -> Result<(), ProtoError> {
+    w.write_embedded(1, |sc| {
+        if !scope_name.is_empty() {
+            sc.write_string(1, scope_name)?;
+        }
+        if !scope_version.is_empty() {
+            sc.write_string(2, scope_version)?;
+        }
+        Ok(())
+    })
+}
+
+fn decode_scope(buf: &[u8]) -> Result<(String, String), OtlpError> {
+    let mut r = ProtoReader::new(buf);
+    let mut name = String::new();
+    let mut version = String::new();
+    while let Some(f) = r.next_field()? {
+        match f.field_number {
+            1 => {
+                if let Some(s) = f.value.as_str()? {
+                    name = String::from(s);
+                }
+            }
+            2 => {
+                if let Some(s) = f.value.as_str()? {
+                    version = String::from(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((name, version))
+}
+
+// ---------------------------------------------------------------------------
+// 2. /v1/traces (ExportTraceServiceRequest <-> rattle_trace::Span)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OtlpTraceBatch {
+    pub resource_attributes: Vec<(String, OtlpValue)>,
+    pub scope_name: String,
+    pub scope_version: String,
+    pub spans: Vec<Span>,
+}
+
+pub fn encode_otlp_traces_request(
+    service_name: &str,
+    scope_name: &str,
+    scope_version: &str,
+    spans: &[Span],
+) -> Result<Vec<u8>, OtlpError> {
+    let resource_attrs = vec![(
+        String::from("service.name"),
+        OtlpValue::String(String::from(service_name)),
+    )];
+    let mut root = ProtoWriter::new();
+    // ExportTraceServiceRequest.resource_spans = 1
+    root.write_embedded(1, |rs| {
+        write_resource(rs, &resource_attrs)?;
+        // ResourceSpans.scope_spans = 2
+        rs.write_embedded(2, |ss| {
+            write_scope(ss, scope_name, scope_version)?;
+            for sp in spans {
+                // ScopeSpans.spans = 2
+                ss.write_embedded(2, |sw| encode_proto_span(sw, sp))?;
+            }
+            Ok(())
+        })
+    })?;
+    Ok(root.into_bytes())
+}
+
+fn encode_proto_span(sw: &mut ProtoWriter, sp: &Span) -> Result<(), ProtoError> {
+    sw.write_bytes(1, &sp.trace_id)?;
+    sw.write_bytes(2, &sp.span_id)?;
+    if let Some(pid) = sp.parent_span_id {
+        sw.write_bytes(4, &pid)?;
+    }
+    sw.write_string(5, &sp.name)?;
+    sw.write_uint64(6, sp.kind as u64)?;
+    sw.write_fixed64(7, sp.start_time_unix_nano)?;
+    sw.write_fixed64(8, sp.end_time_unix_nano)?;
+    for (k, v) in &sp.attributes {
+        write_key_value(sw, 9, k, &OtlpValue::from_span_attr(v))?;
+    }
+    for ev in &sp.events {
+        sw.write_embedded(11, |ew| {
+            ew.write_fixed64(1, ev.time_unix_nano)?;
+            ew.write_string(2, &ev.name)?;
+            for (ek, ev_attr) in &ev.attributes {
+                write_key_value(ew, 3, ek, &OtlpValue::from_span_attr(ev_attr))?;
+            }
+            Ok(())
+        })?;
+    }
+    sw.write_embedded(15, |stw| match &sp.status {
+        SpanStatus::Unset => stw.write_uint64(3, 0),
+        SpanStatus::Ok => stw.write_uint64(3, 1),
+        SpanStatus::Error(msg) => {
+            if !msg.is_empty() {
+                stw.write_string(2, msg)?;
+            }
+            stw.write_uint64(3, 2)
+        }
+    })
+}
+
+pub fn decode_otlp_traces_request(bytes: &[u8]) -> Result<Vec<OtlpTraceBatch>, OtlpError> {
+    let mut r = ProtoReader::new(bytes);
+    let mut batches = Vec::new();
+    while let Some(f) = r.next_field()? {
+        if f.field_number == 1
+            && let Some(rs_bytes) = f.value.as_bytes()
+        {
+            let mut rsr = ProtoReader::new(rs_bytes);
+            let mut res_attrs = Vec::new();
+            let mut scope_list = Vec::new();
+            while let Some(rf) = rsr.next_field()? {
+                match rf.field_number {
+                    1 => {
+                        if let Some(b) = rf.value.as_bytes() {
+                            res_attrs = decode_resource(b)?;
+                        }
+                    }
+                    2 => {
+                        if let Some(b) = rf.value.as_bytes() {
+                            scope_list.push(b);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for ss_bytes in scope_list {
+                let mut ssr = ProtoReader::new(ss_bytes);
+                let mut scope_name = String::new();
+                let mut scope_version = String::new();
+                let mut spans = Vec::new();
+                while let Some(sf) = ssr.next_field()? {
+                    match sf.field_number {
+                        1 => {
+                            if let Some(b) = sf.value.as_bytes() {
+                                (scope_name, scope_version) = decode_scope(b)?;
+                            }
+                        }
+                        2 => {
+                            if let Some(b) = sf.value.as_bytes() {
+                                spans.push(decode_proto_span(b)?);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                batches.push(OtlpTraceBatch {
+                    resource_attributes: res_attrs.clone(),
+                    scope_name,
+                    scope_version,
+                    spans,
+                });
+            }
+        }
+    }
+    Ok(batches)
+}
+
+fn decode_proto_span(buf: &[u8]) -> Result<Span, OtlpError> {
+    let mut r = ProtoReader::new(buf);
+    let mut trace_id = [0u8; 16];
+    let mut span_id = [0u8; 8];
+    let mut parent_span_id = None;
+    let mut name = String::new();
+    let mut kind = SpanKind::Internal;
+    let mut start_ns = 0u64;
+    let mut end_ns = 0u64;
+    let mut attributes = Vec::new();
+    let mut events = Vec::new();
+    let mut status = SpanStatus::Unset;
+
+    while let Some(f) = r.next_field()? {
+        match f.field_number {
+            1 => {
+                if let Some(b) = f.value.as_bytes() {
+                    if b.len() != 16 {
+                        return Err(OtlpError::InvalidTraceIdLength(b.len()));
+                    }
+                    trace_id.copy_from_slice(b);
+                }
+            }
+            2 => {
+                if let Some(b) = f.value.as_bytes() {
+                    if b.len() != 8 {
+                        return Err(OtlpError::InvalidSpanIdLength(b.len()));
+                    }
+                    span_id.copy_from_slice(b);
+                }
+            }
+            4 => {
+                if let Some(b) = f.value.as_bytes()
+                    && !b.is_empty()
+                {
+                    if b.len() != 8 {
+                        return Err(OtlpError::InvalidSpanIdLength(b.len()));
+                    }
+                    let mut pid = [0u8; 8];
+                    pid.copy_from_slice(b);
+                    parent_span_id = Some(pid);
+                }
+            }
+            5 => {
+                if let Some(s) = f.value.as_str()? {
+                    name = String::from(s);
+                }
+            }
+            6 => {
+                if let Some(k) = f.value.as_u64() {
+                    kind = match k {
+                        1 => SpanKind::Internal,
+                        2 => SpanKind::Server,
+                        3 => SpanKind::Client,
+                        4 => SpanKind::Producer,
+                        5 => SpanKind::Consumer,
+                        other => return Err(OtlpError::InvalidSpanKind(other)),
+                    };
+                }
+            }
+            7 => {
+                if let Some(ts) = f.value.as_fixed64() {
+                    start_ns = ts;
+                }
+            }
+            8 => {
+                if let Some(ts) = f.value.as_fixed64() {
+                    end_ns = ts;
+                }
+            }
+            9 => {
+                if let Some(b) = f.value.as_bytes() {
+                    let (k, v) = decode_key_value(b)?;
+                    attributes.push((k, v.to_span_attr()));
+                }
+            }
+            11 => {
+                if let Some(b) = f.value.as_bytes() {
+                    let mut er = ProtoReader::new(b);
+                    let mut ev_ts = 0u64;
+                    let mut ev_name = String::new();
+                    let mut ev_attrs = Vec::new();
+                    while let Some(ef) = er.next_field()? {
+                        match ef.field_number {
+                            1 => {
+                                if let Some(t) = ef.value.as_fixed64() {
+                                    ev_ts = t;
+                                }
+                            }
+                            2 => {
+                                if let Some(s) = ef.value.as_str()? {
+                                    ev_name = String::from(s);
+                                }
+                            }
+                            3 => {
+                                if let Some(ab) = ef.value.as_bytes() {
+                                    let (ak, av) = decode_key_value(ab)?;
+                                    ev_attrs.push((ak, av.to_span_attr()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    events.push(SpanEvent {
+                        name: ev_name,
+                        time_unix_nano: ev_ts,
+                        attributes: ev_attrs,
+                    });
+                }
+            }
+            15 => {
+                if let Some(b) = f.value.as_bytes() {
+                    let mut sr = ProtoReader::new(b);
+                    let mut msg = String::new();
+                    let mut code = 0u64;
+                    while let Some(sf) = sr.next_field()? {
+                        match sf.field_number {
+                            2 => {
+                                if let Some(s) = sf.value.as_str()? {
+                                    msg = String::from(s);
+                                }
+                            }
+                            3 => {
+                                if let Some(c) = sf.value.as_u64() {
+                                    code = c;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    status = match code {
+                        1 => SpanStatus::Ok,
+                        2 => SpanStatus::Error(msg),
+                        _ => SpanStatus::Unset,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(Span {
+        trace_id,
+        span_id,
+        parent_span_id,
+        name,
+        kind,
+        start_time_unix_nano: start_ns,
+        end_time_unix_nano: end_ns,
+        status,
+        attributes,
+        events,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 3. /v1/metrics (ExportMetricsServiceRequest: Gauge, Sum, Histogram)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OtlpNumberValue {
+    Int(i64),
+    Double(f64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OtlpNumberPoint {
+    pub time_unix_nano: u64,
+    pub value: OtlpNumberValue,
+    pub attributes: Vec<(String, OtlpValue)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OtlpHistogramPoint {
+    pub start_time_unix_nano: u64,
+    pub time_unix_nano: u64,
+    pub count: u64,
+    pub sum: f64,
+    pub bucket_counts: Vec<u64>,
+    pub explicit_bounds: Vec<f64>,
+    pub attributes: Vec<(String, OtlpValue)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OtlpMetricData {
+    Gauge(Vec<OtlpNumberPoint>),
+    Sum {
+        monotonic: bool,
+        cumulative: bool,
+        points: Vec<OtlpNumberPoint>,
+    },
+    Histogram {
+        cumulative: bool,
+        points: Vec<OtlpHistogramPoint>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OtlpMetric {
+    pub name: String,
+    pub description: String,
+    pub unit: String,
+    pub data: OtlpMetricData,
+}
+
+fn write_number_point(w: &mut ProtoWriter, pt: &OtlpNumberPoint) -> Result<(), ProtoError> {
+    w.write_fixed64(3, pt.time_unix_nano)?;
+    match pt.value {
+        OtlpNumberValue::Double(d) => w.write_double(4, d)?,
+        OtlpNumberValue::Int(i) => w.write_fixed64(6, i as u64)?, // sfixed64 = 6
+    }
+    for (k, v) in &pt.attributes {
+        write_key_value(w, 7, k, v)?;
+    }
+    Ok(())
+}
+
+fn decode_number_point(buf: &[u8]) -> Result<OtlpNumberPoint, OtlpError> {
+    let mut r = ProtoReader::new(buf);
+    let mut ts = 0u64;
+    let mut val = OtlpNumberValue::Int(0);
+    let mut attrs = Vec::new();
+    while let Some(f) = r.next_field()? {
+        match f.field_number {
+            3 => {
+                if let Some(t) = f.value.as_fixed64() {
+                    ts = t;
+                }
+            }
+            4 => {
+                if let Some(d) = f.value.as_f64() {
+                    val = OtlpNumberValue::Double(d);
+                }
+            }
+            6 => {
+                if let Some(u) = f.value.as_fixed64() {
+                    val = OtlpNumberValue::Int(u as i64);
+                }
+            }
+            7 => {
+                if let Some(b) = f.value.as_bytes() {
+                    attrs.push(decode_key_value(b)?);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(OtlpNumberPoint {
+        time_unix_nano: ts,
+        value: val,
+        attributes: attrs,
+    })
+}
+
+pub fn encode_otlp_metrics_request(
+    service_name: &str,
+    scope_name: &str,
+    metrics: &[OtlpMetric],
+) -> Result<Vec<u8>, OtlpError> {
+    let resource_attrs = vec![(
+        String::from("service.name"),
+        OtlpValue::String(String::from(service_name)),
+    )];
+    let mut root = ProtoWriter::new();
+    root.write_embedded(1, |rm| {
+        write_resource(rm, &resource_attrs)?;
+        rm.write_embedded(2, |sm| {
+            write_scope(sm, scope_name, "1.0.0")?;
+            for m in metrics {
+                sm.write_embedded(2, |mw| {
+                    mw.write_string(1, &m.name)?;
+                    if !m.description.is_empty() {
+                        mw.write_string(2, &m.description)?;
+                    }
+                    if !m.unit.is_empty() {
+                        mw.write_string(3, &m.unit)?;
+                    }
+                    match &m.data {
+                        OtlpMetricData::Gauge(pts) => mw.write_embedded(5, |gw| {
+                            for p in pts {
+                                gw.write_embedded(1, |pw| write_number_point(pw, p))?;
+                            }
+                            Ok(())
+                        }),
+                        OtlpMetricData::Sum {
+                            monotonic,
+                            cumulative,
+                            points,
+                        } => mw.write_embedded(7, |sw| {
+                            for p in points {
+                                sw.write_embedded(1, |pw| write_number_point(pw, p))?;
+                            }
+                            sw.write_uint64(2, if *cumulative { 2 } else { 1 })?;
+                            sw.write_bool(3, *monotonic)
+                        }),
+                        OtlpMetricData::Histogram { cumulative, points } => {
+                            mw.write_embedded(9, |hw| {
+                                for hp in points {
+                                    hw.write_embedded(1, |pw| {
+                                        pw.write_fixed64(2, hp.start_time_unix_nano)?;
+                                        pw.write_fixed64(3, hp.time_unix_nano)?;
+                                        pw.write_fixed64(4, hp.count)?;
+                                        pw.write_double(5, hp.sum)?;
+                                        for &bc in &hp.bucket_counts {
+                                            pw.write_fixed64(6, bc)?;
+                                        }
+                                        for &eb in &hp.explicit_bounds {
+                                            pw.write_double(7, eb)?;
+                                        }
+                                        for (k, v) in &hp.attributes {
+                                            write_key_value(pw, 9, k, v)?;
+                                        }
+                                        Ok(())
+                                    })?;
+                                }
+                                hw.write_uint64(2, if *cumulative { 2 } else { 1 })
+                            })
+                        }
+                    }
+                })?;
+            }
+            Ok(())
+        })
+    })?;
+    Ok(root.into_bytes())
+}
+
+pub fn decode_otlp_metrics_request(bytes: &[u8]) -> Result<Vec<OtlpMetric>, OtlpError> {
+    let mut r = ProtoReader::new(bytes);
+    let mut metrics = Vec::new();
+    while let Some(f) = r.next_field()? {
+        if f.field_number == 1
+            && let Some(rm_bytes) = f.value.as_bytes()
+        {
+            let mut rmr = ProtoReader::new(rm_bytes);
+            while let Some(rf) = rmr.next_field()? {
+                if rf.field_number == 2
+                    && let Some(sm_bytes) = rf.value.as_bytes()
+                {
+                    let mut smr = ProtoReader::new(sm_bytes);
+                    while let Some(sf) = smr.next_field()? {
+                        if sf.field_number == 2
+                            && let Some(m_bytes) = sf.value.as_bytes()
+                        {
+                            metrics.push(decode_proto_metric(m_bytes)?);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(metrics)
+}
+
+fn decode_proto_metric(buf: &[u8]) -> Result<OtlpMetric, OtlpError> {
+    let mut r = ProtoReader::new(buf);
+    let mut name = String::new();
+    let mut description = String::new();
+    let mut unit = String::new();
+    let mut data: Option<OtlpMetricData> = None;
+
+    while let Some(f) = r.next_field()? {
+        match f.field_number {
+            1 => {
+                if let Some(s) = f.value.as_str()? {
+                    name = String::from(s);
+                }
+            }
+            2 => {
+                if let Some(s) = f.value.as_str()? {
+                    description = String::from(s);
+                }
+            }
+            3 => {
+                if let Some(s) = f.value.as_str()? {
+                    unit = String::from(s);
+                }
+            }
+            5 => {
+                if let Some(b) = f.value.as_bytes() {
+                    let mut gr = ProtoReader::new(b);
+                    let mut pts = Vec::new();
+                    while let Some(gf) = gr.next_field()? {
+                        if gf.field_number == 1
+                            && let Some(pb) = gf.value.as_bytes()
+                        {
+                            pts.push(decode_number_point(pb)?);
+                        }
+                    }
+                    data = Some(OtlpMetricData::Gauge(pts));
+                }
+            }
+            7 => {
+                if let Some(b) = f.value.as_bytes() {
+                    let mut sr = ProtoReader::new(b);
+                    let mut pts = Vec::new();
+                    let mut cumulative = true;
+                    let mut monotonic = false;
+                    while let Some(sf) = sr.next_field()? {
+                        match sf.field_number {
+                            1 => {
+                                if let Some(pb) = sf.value.as_bytes() {
+                                    pts.push(decode_number_point(pb)?);
+                                }
+                            }
+                            2 => {
+                                if let Some(t) = sf.value.as_u64() {
+                                    cumulative = t == 2;
+                                }
+                            }
+                            3 => {
+                                if let Some(m) = sf.value.as_bool() {
+                                    monotonic = m;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    data = Some(OtlpMetricData::Sum {
+                        monotonic,
+                        cumulative,
+                        points: pts,
+                    });
+                }
+            }
+            9 => {
+                if let Some(b) = f.value.as_bytes() {
+                    let mut hr = ProtoReader::new(b);
+                    let mut pts = Vec::new();
+                    let mut cumulative = true;
+                    while let Some(hf) = hr.next_field()? {
+                        match hf.field_number {
+                            1 => {
+                                if let Some(pb) = hf.value.as_bytes() {
+                                    let mut pr = ProtoReader::new(pb);
+                                    let mut start_ts = 0u64;
+                                    let mut ts = 0u64;
+                                    let mut count = 0u64;
+                                    let mut sum = 0.0f64;
+                                    let mut buckets = Vec::new();
+                                    let mut bounds = Vec::new();
+                                    let mut attrs = Vec::new();
+                                    while let Some(pf) = pr.next_field()? {
+                                        match pf.field_number {
+                                            2 => {
+                                                if let Some(v) = pf.value.as_fixed64() {
+                                                    start_ts = v;
+                                                }
+                                            }
+                                            3 => {
+                                                if let Some(v) = pf.value.as_fixed64() {
+                                                    ts = v;
+                                                }
+                                            }
+                                            4 => {
+                                                if let Some(v) = pf.value.as_fixed64() {
+                                                    count = v;
+                                                }
+                                            }
+                                            5 => {
+                                                if let Some(v) = pf.value.as_f64() {
+                                                    sum = v;
+                                                }
+                                            }
+                                            6 => {
+                                                if let Some(v) = pf.value.as_fixed64() {
+                                                    buckets.push(v);
+                                                }
+                                            }
+                                            7 => {
+                                                if let Some(v) = pf.value.as_f64() {
+                                                    bounds.push(v);
+                                                }
+                                            }
+                                            9 => {
+                                                if let Some(ab) = pf.value.as_bytes() {
+                                                    attrs.push(decode_key_value(ab)?);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    pts.push(OtlpHistogramPoint {
+                                        start_time_unix_nano: start_ts,
+                                        time_unix_nano: ts,
+                                        count,
+                                        sum,
+                                        bucket_counts: buckets,
+                                        explicit_bounds: bounds,
+                                        attributes: attrs,
+                                    });
+                                }
+                            }
+                            2 => {
+                                if let Some(t) = hf.value.as_u64() {
+                                    cumulative = t == 2;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    data = Some(OtlpMetricData::Histogram {
+                        cumulative,
+                        points: pts,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(OtlpMetric {
+        name,
+        description,
+        unit,
+        data: data.ok_or(OtlpError::MissingMetricData)?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 4. /v1/logs (ExportLogsServiceRequest: LogRecord)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OtlpLogRecord {
+    pub time_unix_nano: u64,
+    pub severity_number: u32,
+    pub severity_text: String,
+    pub body: OtlpValue,
+    pub attributes: Vec<(String, OtlpValue)>,
+    pub trace_id: Option<[u8; 16]>,
+    pub span_id: Option<[u8; 8]>,
+}
+
+pub fn encode_otlp_logs_request(
+    service_name: &str,
+    scope_name: &str,
+    logs: &[OtlpLogRecord],
+) -> Result<Vec<u8>, OtlpError> {
+    let resource_attrs = vec![(
+        String::from("service.name"),
+        OtlpValue::String(String::from(service_name)),
+    )];
+    let mut root = ProtoWriter::new();
+    root.write_embedded(1, |rl| {
+        write_resource(rl, &resource_attrs)?;
+        rl.write_embedded(2, |sl| {
+            write_scope(sl, scope_name, "1.0.0")?;
+            for lr in logs {
+                sl.write_embedded(2, |lw| {
+                    lw.write_fixed64(1, lr.time_unix_nano)?;
+                    lw.write_uint64(2, lr.severity_number as u64)?;
+                    if !lr.severity_text.is_empty() {
+                        lw.write_string(3, &lr.severity_text)?;
+                    }
+                    lw.write_embedded(5, |bw| lr.body.encode(bw))?;
+                    for (k, v) in &lr.attributes {
+                        write_key_value(lw, 6, k, v)?;
+                    }
+                    if let Some(tid) = lr.trace_id {
+                        lw.write_bytes(9, &tid)?;
+                    }
+                    if let Some(sid) = lr.span_id {
+                        lw.write_bytes(10, &sid)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    })?;
+    Ok(root.into_bytes())
+}
+
+pub fn decode_otlp_logs_request(bytes: &[u8]) -> Result<Vec<OtlpLogRecord>, OtlpError> {
+    let mut r = ProtoReader::new(bytes);
+    let mut out = Vec::new();
+    while let Some(f) = r.next_field()? {
+        if f.field_number == 1
+            && let Some(rl_bytes) = f.value.as_bytes()
+        {
+            let mut rlr = ProtoReader::new(rl_bytes);
+            while let Some(rf) = rlr.next_field()? {
+                if rf.field_number == 2
+                    && let Some(sl_bytes) = rf.value.as_bytes()
+                {
+                    let mut slr = ProtoReader::new(sl_bytes);
+                    while let Some(sf) = slr.next_field()? {
+                        if sf.field_number == 2
+                            && let Some(lb) = sf.value.as_bytes()
+                        {
+                            let mut lr = ProtoReader::new(lb);
+                            let mut ts = 0u64;
+                            let mut sev_num = 0u32;
+                            let mut sev_txt = String::new();
+                            let mut body = OtlpValue::String(String::new());
+                            let mut attrs = Vec::new();
+                            let mut trace_id = None;
+                            let mut span_id = None;
+                            while let Some(lf) = lr.next_field()? {
+                                match lf.field_number {
+                                    1 => {
+                                        if let Some(v) = lf.value.as_fixed64() {
+                                            ts = v;
+                                        }
+                                    }
+                                    2 => {
+                                        if let Some(v) = lf.value.as_u64() {
+                                            sev_num = v as u32;
+                                        }
+                                    }
+                                    3 => {
+                                        if let Some(s) = lf.value.as_str()? {
+                                            sev_txt = String::from(s);
+                                        }
+                                    }
+                                    5 => {
+                                        if let Some(b) = lf.value.as_bytes() {
+                                            body = OtlpValue::decode(b)?;
+                                        }
+                                    }
+                                    6 => {
+                                        if let Some(b) = lf.value.as_bytes() {
+                                            attrs.push(decode_key_value(b)?);
+                                        }
+                                    }
+                                    9 => {
+                                        if let Some(b) = lf.value.as_bytes()
+                                            && b.len() == 16
+                                        {
+                                            let mut tid = [0u8; 16];
+                                            tid.copy_from_slice(b);
+                                            trace_id = Some(tid);
+                                        }
+                                    }
+                                    10 => {
+                                        if let Some(b) = lf.value.as_bytes()
+                                            && b.len() == 8
+                                        {
+                                            let mut sid = [0u8; 8];
+                                            sid.copy_from_slice(b);
+                                            span_id = Some(sid);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            out.push(OtlpLogRecord {
+                                time_unix_nano: ts,
+                                severity_number: sev_num,
+                                severity_text: sev_txt,
+                                body,
+                                attributes: attrs,
+                                trace_id,
+                                span_id,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn otlp_protobuf_v1_traces_metrics_and_logs_binary_roundtrips() {
+        // 1. Traces roundtrip bridging rattle_trace::Span
+        let mut sp = Span::start(
+            "POST /v1/chat/completions",
+            SpanKind::Server,
+            [0xAA; 16],
+            [0xBB; 8],
+            Some([0xCC; 8]),
+            1_700_000_000_000_000_000,
+        );
+        sp.set_attr("http.status_code", SpanAttr::Int(200));
+        sp.set_attr("gateway.settled", SpanAttr::Bool(true));
+        sp.add_event(
+            "trade_settled",
+            1_700_000_000_050_000_000,
+            vec![(String::from("units"), SpanAttr::Int(1500))],
+        );
+        sp.finish(1_700_000_000_100_000_000, SpanStatus::Ok);
+
+        let trace_pb =
+            encode_otlp_traces_request("gateway-node", "rattle.telemetry", "1.0.0", &[sp.clone()])
+                .unwrap();
+        let decoded_traces = decode_otlp_traces_request(&trace_pb).unwrap();
+        assert_eq!(decoded_traces.len(), 1);
+        assert_eq!(decoded_traces[0].scope_name, "rattle.telemetry");
+        assert_eq!(decoded_traces[0].spans, vec![sp]);
+
+        // 2. Metrics roundtrip (Sum + Histogram)
+        let metrics = vec![
+            OtlpMetric {
+                name: String::from("requests.total"),
+                description: String::from("Total settled model invocations"),
+                unit: String::from("1"),
+                data: OtlpMetricData::Sum {
+                    monotonic: true,
+                    cumulative: true,
+                    points: vec![OtlpNumberPoint {
+                        time_unix_nano: 1_700_000_000_100_000_000,
+                        value: OtlpNumberValue::Int(42),
+                        attributes: vec![(
+                            String::from("market"),
+                            OtlpValue::String(String::from("MODEL_A")),
+                        )],
+                    }],
+                },
+            },
+            OtlpMetric {
+                name: String::from("latency.ms"),
+                description: String::from("Execution latency histogram"),
+                unit: String::from("ms"),
+                data: OtlpMetricData::Histogram {
+                    cumulative: true,
+                    points: vec![OtlpHistogramPoint {
+                        start_time_unix_nano: 1_700_000_000_000_000_000,
+                        time_unix_nano: 1_700_000_000_100_000_000,
+                        count: 10,
+                        sum: 125.5,
+                        bucket_counts: vec![3, 5, 2],
+                        explicit_bounds: vec![10.0, 50.0],
+                        attributes: Vec::new(),
+                    }],
+                },
+            },
+        ];
+        let metrics_pb = encode_otlp_metrics_request("gateway-node", "rattle.metrics", &metrics).unwrap();
+        assert_eq!(decode_otlp_metrics_request(&metrics_pb).unwrap(), metrics);
+
+        // 3. Logs roundtrip
+        let logs = vec![OtlpLogRecord {
+            time_unix_nano: 1_700_000_000_100_000_000,
+            severity_number: 9,
+            severity_text: String::from("INFO"),
+            body: OtlpValue::String(String::from("Settled request req_001")),
+            attributes: vec![(String::from("fill_count"), OtlpValue::Int(2))],
+            trace_id: Some([0xAA; 16]),
+            span_id: Some([0xBB; 8]),
+        }];
+        let logs_pb = encode_otlp_logs_request("gateway-node", "rattle.logs", &logs).unwrap();
+        assert_eq!(decode_otlp_logs_request(&logs_pb).unwrap(), logs);
+    }
+}

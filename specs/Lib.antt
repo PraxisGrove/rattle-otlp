@@ -1,0 +1,3 @@
+module Lib {
+    // Public API specification for rattle-otlp (CNCF OpenTelemetry OTLP/Protobuf v1 traces, metrics & logs).
+}
