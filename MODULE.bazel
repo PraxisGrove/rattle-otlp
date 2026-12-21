@@ -1,8 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-otlp: Pure-Rattle extended standard library package."""
+
 module(
     name = "rattle_otlp",
     version = "0.1.0",
 )
 
-bazel_dep(name = "rules_rattle", version = "0.1.0")
+bazel_dep(name = "rattle")
 bazel_dep(name = "rattle_protobuf", version = "0.1.0")
 bazel_dep(name = "rattle_trace", version = "0.1.0")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+git_override(
+    module_name = "rattle_protobuf",
+    commit = "c4504980dc01f41742b0492f64ddbf087da9b5eb",
+    remote = "https://github.com/PraxisGrove/rattle-protobuf.git",
+)
+
+git_override(
+    module_name = "rattle_json",
+    commit = "3ffe9abe8a873c7fc91ae32c762e2fafde549677",
+    remote = "https://github.com/PraxisGrove/rattle-json.git",
+)
+
+git_override(
+    module_name = "rattle_trace",
+    commit = "12f134d0b2d34bd057847bb5308a851e5af7e589",
+    remote = "https://github.com/PraxisGrove/rattle-trace.git",
+)
